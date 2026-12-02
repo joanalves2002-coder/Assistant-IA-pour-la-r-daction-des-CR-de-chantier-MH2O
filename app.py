@@ -1,738 +1,549 @@
+"""Appli « MH2O · Comptes rendus » — lancer avec :  streamlit run app.py"""
+from datetime import date
+
 import streamlit as st
-import anthropic
-import re
-import json
-from docx import Document
-from docx.shared import RGBColor
-from docx.oxml.ns import qn
-from docx.text.paragraph import Paragraph
-from docx.table import _Cell, _Row
-from copy import deepcopy
-import io
-import os
-from datetime import date, timedelta
 
-# ── Config page ──────────────────────────────────────────────────────────────
-st.set_page_config(
-    page_title="Assistant CR — MH2O",
-    page_icon="🏗️",
-    layout="wide"
+import config
+import db
+import ia
+import stockage
+import word
+from config import COULEUR_NOUVEAUX_POINTS, NOM_APPLI
+
+st.set_page_config(page_title=NOM_APPLI, page_icon="📋", layout="wide")
+
+
+@st.cache_resource
+def demarrage():
+    """Crée les tables et le compartiment de fichiers au premier lancement (une seule fois)."""
+    db.initialiser()
+    stockage.initialiser()
+    return True
+
+
+try:
+    demarrage()
+except Exception as erreur:
+    st.error("Connexion au stockage impossible. Vérifiez les Secrets (SUPABASE_DB_URL, SUPABASE_URL, "
+             f"SUPABASE_SECRET_KEY).\n\nDétail : {erreur}")
+    st.stop()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fichier(cle):
+    return stockage.lire(cle)
+
+st.markdown(
+    """
+    <style>
+    [data-testid="stSidebar"] { background: #1F3864; }
+    [data-testid="stSidebar"] * { color: #FFFFFF; }
+    [data-testid="stSidebar"] button { background: rgba(255,255,255,0.08); border: none; text-align: left; }
+    .stButton button[kind="primary"] { background: #E8A020; color: #14213D; border: none; font-weight: 600; }
+    .badge { font-size: 0.8rem; font-weight: 600; padding: 2px 10px; border-radius: 999px; }
+    .Diffusé { background: #E3F1E6; color: #1E5E2F; }
+    .Validé { background: #DDEBF7; color: #1F3864; }
+    .Brouillon { background: #FDF1DC; color: #7A4B00; }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
-# ── Style ─────────────────────────────────────────────────────────────────────
-st.markdown("""
-<style>
-    .main { background-color: #f4f7fb; }
-    .stApp { font-family: 'DM Sans', sans-serif; }
-    .header-box {
-        background: #0d1f3c;
-        color: white;
-        padding: 24px 32px;
-        border-radius: 12px;
-        margin-bottom: 24px;
-    }
-    .header-box h1 { color: white; margin: 0; font-size: 28px; }
-    .header-box p { color: rgba(255,255,255,0.7); margin: 8px 0 0; }
-    .accent { color: #e8a020; }
-</style>
-""", unsafe_allow_html=True)
+etat = st.session_state
+etat.setdefault("utilisateur", None)
+etat.setdefault("page", "chantiers")
+etat.setdefault("chantier_id", None)
+etat.setdefault("ajouts", [])  # points en attente pour le nouveau CR
+etat.setdefault("propositions", [])  # liste de {'section_index', 'texte'}
 
-st.markdown("""
-<div class="header-box">
-    <h1>🏗️ Assistant CR <span class="accent">MH2O</span></h1>
-    <p>Reformulation de notes de chantier et insertion automatique dans le Word du CR précédent</p>
-</div>
-""", unsafe_allow_html=True)
 
-with st.sidebar:
-    st.markdown("### ⚙️ Configuration")
-    # Clé lue dans .streamlit/secrets.toml ou la variable d'environnement, sinon saisie manuelle
+def aller(page, chantier_id=None):
+    etat.page = page
+    if chantier_id is not None:
+        etat.chantier_id = chantier_id
+    st.rerun()
+
+
+def badge(statut):
+    return f'<span class="badge {statut}">{statut}</span>'
+
+
+def date_fr(iso):
     try:
-        cle_defaut = st.secrets.get("ANTHROPIC_API_KEY", "")
-    except Exception:
-        cle_defaut = ""
-    cle_defaut = cle_defaut or os.environ.get("ANTHROPIC_API_KEY", "")
-    if cle_defaut:
-        # Jamais renvoyée au navigateur : un champ pré-rempli pourrait être affiché avec 👁
-        api_key = cle_defaut
-        st.caption("🔑 Clé API chargée depuis les secrets")
-    else:
-        api_key = st.text_input("Clé API Claude", type="password", placeholder="sk-ant-...")
-    st.markdown("---")
-    st.markdown("""
-### 📖 Comment utiliser
-1. Entre ta clé API Claude (ou mets-la dans `.streamlit/secrets.toml`)
-2. Upload le Word du CR précédent
-3. Vérifie les infos du nouveau CR (pré-remplies)
-4. Saisis toutes tes notes brutes, toutes sections confondues
-5. Vérifie le tableau des points générés
-6. Génère et télécharge le nouveau CR
-    """)
-
-# ── Constantes ────────────────────────────────────────────────────────────────
-BLEU = RGBColor(0x00, 0x00, 0xFF)
-BLEU_TITRE = RGBColor(0x98, 0xB5, 0xD8)
-NOIR = RGBColor(0x00, 0x00, 0x00)
-ROUGE = RGBColor(0xFF, 0x00, 0x00)
-
-# ── Fonctions ─────────────────────────────────────────────────────────────────
-
-def ecrire_dans_cellule(cell, texte, gras_majuscules=False, couleur=BLEU, ajouter=False):
-    """Écrit en bleu (par défaut) en reprenant la police de la cellule ; entreprises (MAJUSCULES) en gras si demandé.
-    ajouter=True complète le texte existant au lieu de le remplacer."""
-    paras = cell.paragraphs
-    if ajouter:
-        para = next((p for p in reversed(paras) if p.text.strip()), paras[-1])
-        runs_texte = [r for r in para.runs if r.text.strip()]
-        run_modele = runs_texte[-1] if runs_texte else None
-        texte = " " + texte
-    else:
-        for para in paras[1:]:
-            para._p.getparent().remove(para._p)
-        para = paras[0]
-        # Mise en forme du premier run existant (police, taille…) à réutiliser
-        run_modele = next((r for r in para.runs if r.text.strip()), None)
-    rpr = run_modele._r.rPr if run_modele is not None else None
-    if rpr is None and para._p.pPr is not None:
-        # Cellule vide : Word garde la mise en forme sur la marque de paragraphe
-        rpr = para._p.pPr.find(qn("w:rPr"))
-    rpr = deepcopy(rpr) if rpr is not None else None
-    if not ajouter:
-        for enfant in list(para._p):
-            if enfant.tag != qn("w:pPr"):
-                para._p.remove(enfant)
-    tokens = re.split(r'(\b[A-Z]{2}[A-Z0-9\-&/]*\b)', texte) if gras_majuscules else [texte]
-    for token in tokens:
-        if not token:
-            continue
-        run = para.add_run(token)
-        if rpr is not None:
-            run._r.insert(0, deepcopy(rpr))
-        run.font.color.rgb = couleur
-        if gras_majuscules:
-            run.bold = bool(re.match(r'^[A-Z]{2}[A-Z0-9\-&/]*$', token))
-
-
-def ligne_modele(table):
-    """Dernière ligne remplie du tableau, ou None."""
-    return next((r for r in reversed(table.rows[1:]) if r.cells[0].text.strip()), None)
-
-
-def ajouter_ligne(table, modele):
-    """Nouvelle ligne copiée sur le modèle : mêmes largeurs, bordures et alignements."""
-    if modele is None:
-        row = table.add_row()
-    else:
-        tr = deepcopy(modele._tr)
-        table.rows[-1]._tr.addnext(tr)
-        row = _Row(tr, table)
-    # Cellules réelles (une cellule fusionnée n'apparaît qu'une fois)
-    return [_Cell(tc, table) for tc in row._tr.tc_lst]
-
-
-def colonnes_du_tableau(table, nb_cellules):
-    """Repère les colonnes d'après l'en-tête (ACTION PAR, NOTE LE, POUR LE, FAIT LE)."""
-    roles = {"texte": 0}
-    entetes = [_Cell(tc, table).text.upper() for tc in table.rows[0]._tr.tc_lst]
-    if len(entetes) == nb_cellules:
-        for i, nom in enumerate(entetes[1:], start=1):
-            if "ACTION" in nom or "RESP" in nom:
-                roles.setdefault("responsable", i)
-            elif "NOTE" in nom:
-                roles.setdefault("note_le", i)
-            elif "POUR" in nom or "CHÉANCE" in nom or "CHEANCE" in nom:
-                roles.setdefault("pour_le", i)
-            elif "FAIT" in nom:
-                roles.setdefault("fait_le", i)
-    if len(roles) == 1:
-        # En-tête non reconnu : ordre habituel
-        for i, role in enumerate(["responsable", "note_le", "pour_le", "fait_le"], start=1):
-            if i < nb_cellules:
-                roles[role] = i
-    return roles
-
-
-JOURS_FR = ["LUNDI", "MARDI", "MERCREDI", "JEUDI", "VENDREDI", "SAMEDI", "DIMANCHE"]
-MOIS_FR = ["JANVIER", "FÉVRIER", "MARS", "AVRIL", "MAI", "JUIN",
-           "JUILLET", "AOÛT", "SEPTEMBRE", "OCTOBRE", "NOVEMBRE", "DÉCEMBRE"]
-
-# Mots en majuscules qui ne sont pas des entreprises
-MOTS_EXCLUS = {
-    "PA", "PM", "EN", "ATT", "ATTENTE", "FAIT", "CR", "RDV", "BAT", "NB", "OK", "NON", "ACTION PAR",
-    "DESIGNATION", "REUNION", "RÉUNION", "DATE", "STATUT", "OBS", "RESP", "LE", "LA",
-    "LES", "DE", "DU", "DES", "ET", "AU", "AUX", "SUR", "POUR", "PAR",
-} | set(JOURS_FR) | set(MOIS_FR)
-
-
-def tous_les_paragraphes(doc):
-    """Tous les paragraphes : corps, tableaux, zones de texte, en-têtes et pieds de page."""
-    racines = [doc.element.body]
-    for sec in doc.sections:
-        for hf in (sec.header, sec.first_page_header, sec.even_page_header,
-                   sec.footer, sec.first_page_footer, sec.even_page_footer):
-            # Un en-tête lié au précédent n'a pas de contenu propre
-            if not hf.is_linked_to_previous:
-                racines.append(hf._element)
-    paragraphes, vus = [], set()
-    for racine in racines:
-        if id(racine) in vus:
-            continue
-        vus.add(id(racine))
-        paragraphes.extend(Paragraph(p, None) for p in racine.iter(qn("w:p")))
-    return paragraphes
-
-
-def remplacer_texte_paragraphe(para, nouveau):
-    """Remplace le texte d'un paragraphe découpé en plusieurs runs, en gardant la mise en forme du 1er."""
-    runs = [r for r in para.runs if r.text]
-    if not runs:
-        return
-    runs[0].text = nouveau
-    for run in runs[1:]:
-        run.text = ""
-
-
-def infos_cr_precedent(doc):
-    """Extrait (numéro, heure du RDV) du CR précédent, None si introuvable."""
-    numero, heure = None, None
-    for para in tous_les_paragraphes(doc):
-        txt = para.text.upper()
-        if numero is None and ("CR DE REUNION" in txt or "CR DE RÉUNION" in txt):
-            m = re.search(r'N°\s*(\d+)', txt)
-            if m:
-                numero = int(m.group(1))
-        if heure is None and "PROCHAIN RDV" in txt:
-            m = re.search(r'(\d{1,2})\s*[H:]\s*(\d{2})?', txt)
-            if m:
-                heure = f"{int(m.group(1)):02d}h{m.group(2) or '00'}"
-    return numero, heure
-
-
-def formater_rdv(jour, heure):
-    """Ex : MARDI 03 NOVEMBRE 2026 à 09h00"""
-    return f"{JOURS_FR[jour.weekday()]} {jour.day:02d} {MOIS_FR[jour.month - 1]} {jour.year} à {heure}"
-
-
-def entreprises_connues(doc, index_tables):
-    """Noms courts utilisés dans la colonne ACTION PAR (ROC, 3G, MOA, MOEX…), du plus fréquent au moins fréquent."""
-    valeurs = []
-    for i in index_tables:
-        table = doc.tables[i]
-        for row in table.rows[1:]:
-            tcs = row._tr.tc_lst
-            roles = colonnes_du_tableau(table, len(tcs))
-            if "responsable" in roles:
-                texte = " ".join(_Cell(tcs[roles["responsable"]], table).text.split())
-                # « ROC/ MOEX - MOA » → ROC, MOEX, MOA
-                valeurs += [v.strip() for v in re.split(r'\s*[/,]\s*|\s+-\s+', texte) if v.strip()]
-    simples = set(valeurs)
-    noms = []
-    for v in valeurs:
-        mots = v.split()
-        # « MOA MOEX » = deux noms déjà connus ; « ROC FACADE » reste un nom
-        morceaux = mots if len(mots) > 1 and all(m in simples for m in mots) else [v]
-        noms += [m for m in morceaux if m.upper() not in MOTS_EXCLUS and not m.isdigit()]
-    return sorted(set(noms), key=lambda n: -noms.count(n))
-
-
-def apercu_sections(doc, sections, nb=4):
-    """Derniers points de chaque section, pour que l'IA voie de quoi parle chacune."""
-    apercu = {}
-    for nom, i in sections.items():
-        textes = [" ".join(r.cells[0].text.split()) for r in doc.tables[i].rows[1:]]
-        apercu[nom] = [t[:150] for t in textes if t][-nb:]
-    return apercu
-
-
-def intervenants_du_chantier(doc):
-    """Tableau des intervenants (en-tête DESIGNATION) : [{"lot": ..., "entreprise": ...}].
-    Entreprise vide = pas encore désignée."""
-    lots = {}
-    for table in doc.tables:
-        if not table.rows or "DESIGNATION" not in table.rows[0].cells[0].text.upper():
-            continue
-        for row in table.rows[1:]:
-            cells = row.cells
-            if len(cells) < 2:
-                continue
-            lot = " ".join(cells[0].text.split())
-            if lot and lot not in lots:
-                # 1re ligne du lot = nom de l'entreprise (les suivantes : adresse, contacts)
-                lots[lot] = " ".join(cells[1].text.split())
-    return [{"lot": lot, "entreprise": ent} for lot, ent in lots.items()]
-
-
-def repasser_en_noir(doc):
-    """Les ajouts bleus du CR précédent deviennent de l'historique (noir)."""
-    nb = 0
-    for para in tous_les_paragraphes(doc):
-        for run in para.runs:
-            if run.font.color.type is not None and run.font.color.rgb == BLEU:
-                run.font.color.rgb = NOIR
-                nb += 1
-    return nb
-
-
-def lire_date(texte):
-    """« 31-03-26 », « 31/03/2026 »… en début de texte → date, sinon None."""
-    m = re.match(r'\s*(\d{1,2})[-/](\d{1,2})[-/](\d{4}|\d{2})\b', texte or "")
-    if not m:
-        return None
-    jour, mois, annee = (int(x) for x in m.groups())
-    try:
-        return date(annee if annee > 99 else 2000 + annee, mois, jour)
+        a, m, j = iso.split("-")
+        return f"{j}/{m}/{a}"
     except ValueError:
-        return None
+        return iso
 
 
-def cellules_du_point(doc, pid):
-    """« T12-L5 » → (tableau, cellules réelles de la ligne, rôles des colonnes)."""
-    i, j = (int(x) for x in re.findall(r'\d+', pid))
-    table = doc.tables[i]
-    tcs = table.rows[j]._tr.tc_lst
-    return table, tcs, colonnes_du_tableau(table, len(tcs))
+# =====================================================================
+# Premier lancement : création du compte administrateur
+# =====================================================================
+if db.nb_utilisateurs() == 0:
+    st.title(NOM_APPLI)
+    st.subheader("Premier lancement : créez le compte administrateur")
+    with st.form("premier_admin"):
+        nom = st.text_input("Nom et prénom")
+        email = st.text_input("E-mail professionnel")
+        mdp = st.text_input("Mot de passe (8 caractères minimum)", type="password")
+        mdp2 = st.text_input("Confirmer le mot de passe", type="password")
+        if st.form_submit_button("Créer le compte", type="primary"):
+            if not (nom and email and mdp):
+                st.error("Tous les champs sont obligatoires.")
+            elif len(mdp) < 8:
+                st.error("Le mot de passe doit faire au moins 8 caractères.")
+            elif mdp != mdp2:
+                st.error("Les deux mots de passe ne correspondent pas.")
+            else:
+                db.creer_utilisateur(nom, email, mdp, role="admin")
+                st.success("Compte créé. Vous pouvez vous connecter.")
+                st.rerun()
+    st.stop()
 
+# =====================================================================
+# Connexion
+# =====================================================================
+if etat.utilisateur is None:
+    _, centre, _ = st.columns([1, 1.2, 1])
+    with centre:
+        st.title(NOM_APPLI)
+        st.caption("Espace réservé aux équipes MOEX / OPC")
+        with st.form("connexion"):
+            email = st.text_input("Adresse e-mail professionnelle")
+            mdp = st.text_input("Mot de passe", type="password")
+            if st.form_submit_button("Se connecter", type="primary", use_container_width=True):
+                u = db.authentifier(email, mdp)
+                if u:
+                    etat.utilisateur = u
+                    st.rerun()
+                else:
+                    st.error("E-mail ou mot de passe incorrect.")
+        st.caption("Chaque utilisateur ne voit que les chantiers qui lui sont attribués. "
+                   "Les comptes sont créés par l'administrateur.")
+    st.stop()
 
-def points_ouverts(doc, sections):
-    """Actions du CR précédent pas encore soldées (FAIT LE vide, RAPPEL, EN ATT, EN COURS…).
-    Les points PM (pour mémoire) ne sont pas suivis, sauf s'ils sont déjà en rappel."""
-    ouverts = []
-    for nom, i in sections.items():
-        table = doc.tables[i]
-        for j in range(1, len(table.rows)):
-            pid = f"T{i}-L{j}"
-            _, tcs, roles = cellules_du_point(doc, pid)
-            if not {"texte", "pour_le", "fait_le"} <= roles.keys() or max(roles.values()) >= len(tcs):
-                continue
-            val = {r: " ".join(_Cell(tcs[idx], table).text.split()) for r, idx in roles.items()}
-            fait, pour = val["fait_le"].upper(), val["pour_le"].upper()
-            if not val["texte"] or fait == "FAIT LE":  # ligne vide ou en-tête répété
-                continue
-            if lire_date(fait) or fait in ("FAIT", "NON FAIT", "PM") or fait.startswith("SANS OBJET"):
-                continue
-            if pour == "PM" and not fait.startswith(("RAPPEL", "EN ")):
-                continue
-            ouverts.append({"id": pid, "section": nom, "texte": val["texte"],
-                            "responsable": val.get("responsable", ""), "note_le": val.get("note_le", ""),
-                            "pour_le": val["pour_le"], "fait_le": val["fait_le"]})
-    return ouverts
+utilisateur = etat.utilisateur
+est_admin = utilisateur["role"] == "admin"
 
-
-def retard_jours(point, jour):
-    """Jours de retard à la date du CR si l'échéance est dépassée et le point sans suite (vide ou RAPPEL)."""
-    fait = point["fait_le"].upper()
-    if fait and not fait.startswith("RAPPEL"):
-        return None
-    debut = lire_date(point["pour_le"])
-    if debut is None and point["pour_le"].upper() == "SANS DELAI" and "JOURS" in fait:
-        debut = lire_date(point["note_le"])  # « SANS DELAI » : retard compté depuis la note
-    if debut is None or debut >= jour:
-        return None
-    return (jour - debut).days
-
-
-def maj_cellule(doc, pid, role, texte, couleur=BLEU, ajouter=False):
-    """Écrit dans une colonne d'une ligne existante du CR."""
-    table, tcs, roles = cellules_du_point(doc, pid)
-    if role in roles and roles[role] < len(tcs):
-        ecrire_dans_cellule(_Cell(tcs[roles[role]], table), texte,
-                            gras_majuscules=(role == "texte"), couleur=couleur, ajouter=ajouter)
-
-
-# ── Upload ────────────────────────────────────────────────────────────────────
-st.markdown("### 📂 Étape 1 — Upload du CR précédent")
-uploaded_file = st.file_uploader(
-    "Dépose le fichier Word du CR précédent (.docx)",
-    type=["docx"]
-)
-
-if uploaded_file:
-    doc_bytes = uploaded_file.read()
-    doc = Document(io.BytesIO(doc_bytes))
-
-    # Détecter les sections (tables ≥5 colonnes, hors DESIGNATION)
-    sections = {}
-    for i, table in enumerate(doc.tables):
-        if len(table.columns) >= 5 and len(table.rows) >= 1:
-            en_tete = table.rows[0].cells[0].text.strip()
-            if en_tete and len(en_tete) > 2 and "DESIGNATION" not in en_tete.upper():
-                label = f"{en_tete[:60]} (tableau {i+1})"
-                sections[label] = i
-
-    num_prec, heure_prec = infos_cr_precedent(doc)
-    intervenants = intervenants_du_chantier(doc)
-    apercu = apercu_sections(doc, sections)
-    ouverts = points_ouverts(doc, sections)
-    entreprises = entreprises_connues(doc, sections.values())
-
-    st.success(f"✅ {len(doc.tables)} tableaux trouvés · {len(sections)} sections détectées")
-
-    # ── Infos CR ─────────────────────────────────────────────────────────────
-    st.markdown("### 📋 Étape 2 — Informations du nouveau CR")
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        num_cr = st.text_input(
-            "Numéro du CR",
-            value=str(num_prec + 1) if num_prec is not None else "",
-            placeholder="Ex : 29",
-            help=f"CR précédent : N°{num_prec}" if num_prec is not None else None,
-        )
-    with c2:
-        date_cr = st.date_input("Date de la réunion", value=date.today(), format="DD/MM/YYYY")
-    with c3:
-        # Par défaut : une semaine plus tard, même heure que le RDV précédent
-        prochain = st.text_input(
-            "Prochain RDV",
-            value=formater_rdv(date_cr + timedelta(days=7), heure_prec or "09h00"),
-        )
-
-    with st.expander(f"👷 Qui fait quoi — {len(intervenants)} lots / intervenants lus dans le CR"):
-        st.caption("Entreprise vide = pas encore désignée. Tu peux corriger ou compléter.")
-        intervenants_edites = st.data_editor(
-            intervenants,
-            num_rows="dynamic",
-            use_container_width=True,
-            column_config={
-                "lot": st.column_config.TextColumn("Lot / rôle", width="medium"),
-                "entreprise": st.column_config.TextColumn("Entreprise", width="large"),
-            },
-        )
-    entreprises_txt = st.text_input(
-        "Noms courts utilisés dans la colonne ACTION PAR",
-        value=", ".join(entreprises),
-        help="L'IA utilise ces noms courts (ex : ROC plutôt que ROC - ROCHEFOLLE CONSTRUCTIONS)",
-    )
-    repasser_noir = st.checkbox(
-        "Repasser en noir les ajouts bleus du CR précédent", value=True
-    )
-    retards = [(p, n) for p in ouverts if (n := retard_jours(p, date_cr))]
-    maj_retards = st.checkbox(
-        f"⏰ Mettre à jour les {len(retards)} échéances dépassées (FAIT LE → « RAPPEL n JOURS DE RETARD » en rouge)",
-        value=True,
-    )
-    with st.expander(f"Voir les {len(ouverts)} points ouverts du CR précédent, dont {len(retards)} en retard"):
-        st.dataframe(
-            [{"Section": p["section"], "Texte": p["texte"], "Action par": p["responsable"],
-              "Pour le": p["pour_le"], "Fait le": p["fait_le"],
-              "Retard": f"{n} j" if (n := retard_jours(p, date_cr)) else ""} for p in ouverts],
-            use_container_width=True,
-        )
-
-    # ── Section ───────────────────────────────────────────────────────────────
-    st.markdown("### 🎯 Étape 3 — Sections du CR")
-    if sections:
-        st.caption("L'IA range chaque point dans la bonne section : " + " · ".join(sections))
+# =====================================================================
+# Menu latéral
+# =====================================================================
+with st.sidebar:
+    st.markdown(f"### {NOM_APPLI}")
+    st.write("")
+    if st.button("🏗️  Mes chantiers", use_container_width=True):
+        aller("chantiers")
+    if st.button("🔎  Recherche", use_container_width=True):
+        aller("recherche")
+    if est_admin and st.button("⚙️  Administration", use_container_width=True):
+        aller("admin")
+    if st.button("🔑  Mon mot de passe", use_container_width=True):
+        aller("mot_de_passe")
+    st.divider()
+    st.write(f"**{utilisateur['nom']}**")
+    st.caption("Administrateur" if est_admin else "Utilisateur")
+    if st.button("Déconnexion", use_container_width=True):
+        for cle in list(etat.keys()):
+            del etat[cle]
+        st.rerun()
+    if config.mode_supabase():
+        st.caption("☁️ Données enregistrées sur Supabase.")
     else:
-        st.warning("⚠️ Aucune section détectée.")
+        st.caption("💾 Mode local : données enregistrées sur cet appareil uniquement.")
+    if ia.mode_demo():
+        st.caption("⚠️ Mode démo : aucune clé d'API IA configurée, la reformulation est simplifiée.")
 
-    # ── Notes ─────────────────────────────────────────────────────────────────
-    st.markdown("### ✏️ Étape 4 — Notes brutes")
-    notes = st.text_area(
-        "Tes notes de réunion (toutes sections confondues) :",
-        height=250,
-        placeholder="- serbois retard bat3\n- bazzi peinture 80% bat1\n- enedis raccordement prévu 3 avril"
-    )
 
-    # ── Génération ────────────────────────────────────────────────────────────
-    if st.button("🤖 Générer les points CR avec l'IA", type="primary", use_container_width=True):
-        if not api_key:
-            st.error("⚠️ Entre ta clé API dans la barre latérale")
-        elif not notes.strip():
-            st.error("⚠️ Saisis tes notes")
-        elif not sections:
-            st.error("⚠️ Aucune section où insérer les points")
-        else:
-            with st.spinner("L'IA reformule tes notes..."):
-                try:
-                    client = anthropic.Anthropic(api_key=api_key)
-                    prompt = f"""Tu es assistant MOE chez MH2O, ingénierie du bâtiment.
-Reformule ces notes brutes en points de CR professionnels et range chacun dans la bonne section du CR.
+# =====================================================================
+# Pages
+# =====================================================================
+def page_chantiers():
+    haut_g, haut_d = st.columns([3, 1])
+    haut_g.title("Mes chantiers")
+    haut_g.caption("Tous les comptes rendus, rangés par chantier.")
+    chantiers = db.chantiers_visibles(utilisateur)
+    if not chantiers:
+        st.info("Aucun chantier pour l'instant." + (" Créez-en un dans Administration." if est_admin
+                                                     else " Demandez à l'administrateur de vous en attribuer un."))
+        return
+    colonnes = st.columns(3)
+    for i, c in enumerate(chantiers):
+        with colonnes[i % 3].container(border=True):
+            st.markdown(f"#### {c['nom']}")
+            st.caption(f"{c['ville'] or '—'} · {c['statut']}")
+            dernier = f"n°{c['dernier_numero']}" if c["dernier_numero"] else "aucun"
+            st.write(f"Dernier CR : **{dernier}**")
+            st.caption("Rédaction" if c["droit"] == "redaction" else "Lecture seule")
+            if st.button("Voir les comptes rendus →", key=f"ouvrir_{c['id']}", use_container_width=True):
+                aller("chantier", c["id"])
 
-RÈGLES :
-- Chaque point = une phrase courte et factuelle
-- Noms d'entreprises en MAJUSCULES (SERBOIS, BAZZI, ENEDIS, ROC...)
-- Action par : l'entreprise ou l'intervenant qui doit agir (ex : SERBOIS, MH2O)
-- Pour le : échéance au format JJ-MM-AA si les notes en donnent une (« pour le 6/11 », « avant vendredi »…), sinon vide
-- Fait le : vide si l'action n'est pas entièrement terminée (« reste la façade » = pas fait) ;
-  si elle est terminée, la date de réalisation au format JJ-MM-AA quand les notes la précisent (« fait le 20/10 », « fait lundi »…), sinon FAIT
-- Le texte ne contient pas le responsable entre parenthèses ; la date d'un événement (réunion, livraison, visite…) reste dans le texte,
-  « pour le » est réservé à l'échéance d'une action demandée
-- Section : traite chaque note indépendamment, sans reprendre l'entreprise ou la section de la note précédente
-  · une section « Lot … – Entreprise X » seulement si la note concerne cette entreprise ou ce corps d'état
-  · une note qui ne vise pas une entreprise précise (réunion échantillons, réunion de coordination, visite, planning général…)
-    va dans la section transversale où ce sujet est déjà traité (MOEX, OPC, PLANNING, MOA…) : regarde les derniers points de chaque section
-- Entreprises : retrouve-les dans la liste « QUI FAIT QUOI » ci-dessous, même si la note est approximative
-- Écris-les avec le nom court déjà utilisé dans le CR (texte et action par) : {entreprises_txt or "aucun"}
-  (ex : ROC plutôt que ROC - ROCHEFOLLE CONSTRUCTIONS, 3G plutôt que 3G CONSTRUCTION) ; sinon le nom de la liste
-- Si une note désigne un corps d'état (« le peintre », « l'électricien », « le plombier »…), retrouve l'entreprise du lot correspondant
-- Si un LOT n'a pas d'entreprise, elle n'est pas encore désignée : n'invente aucun nom, écris « l'entreprise du LOT XX (non désignée) » et mets le lot en action par (ex : LOT 19)
-- Pour les lignes sans numéro de lot (concessionnaires : ENEDIS, FRANCE TELECOM, GAZ…), le nom de la ligne désigne l'intervenant (ex : ENEDIS)
-- POINTS OUVERTS : si une note fait avancer ou solde un point ouvert listé plus bas, ne crée PAS de nouveau point ;
-  ajoute une entrée dans « mises_a_jour » avec l'id du point (seulement pour les points clairement concernés) :
-  · fait_le : FAIT, ou la date JJ-MM-AA si les notes la précisent, quand c'est terminé ; EN COURS ou EN ATT pour un simple avancement ; sinon vide (inchangé)
-  · pour_le : nouvelle échéance JJ-MM-AA si les notes en donnent une, sinon vide (inchangé)
-  · complement : courte phrase factuelle ajoutée à la fin du texte existant (ex : « ROC indique une livraison le 12-11-26. »), sinon vide
 
-EXEMPLES (texte → action par, pour le, fait le) :
-MH2O demande à SERBOIS de transmettre un planning actualisé pour le Bâtiment 3. → SERBOIS, 06-11-26, (vide)
-Raccordement ENEDIS prévu le 03-04-26, confirmation attendue. → MH2O, (vide), (vide)
-Retouches peinture cage d'escalier A effectuées par BAZZI. → BAZZI, (vide), FAIT
-Reprise des enduits Bâtiment 2 réalisée par SERBOIS le 20-10-26. → SERBOIS, (vide), 20-10-26
+def page_chantier():
+    cid = etat.chantier_id
+    c = db.chantier(cid)
+    droit = db.droit_sur_chantier(utilisateur, cid)
+    if not c or not droit:
+        st.error("Chantier introuvable ou accès refusé.")
+        return
+    if st.button("← Mes chantiers"):
+        aller("chantiers")
+    crs = db.crs_du_chantier(cid)
 
-QUI FAIT QUOI (lot / rôle → entreprise) :
-{chr(10).join("- " + (i.get("lot") or "") + " → " + ((i.get("entreprise") or "").strip() or "NON DÉSIGNÉE") for i in intervenants_edites if i.get("lot"))}
+    g, d = st.columns([3, 1])
+    g.title(c["nom"])
+    g.caption(" · ".join(x for x in [c["ville"], f"Maître d'ouvrage : {c['maitre_ouvrage']}" if c["maitre_ouvrage"] else "", c["statut"]] if x))
+    if droit == "redaction" and crs:
+        if d.button(f"+ Nouveau CR (n°{crs[0]['numero'] + 1})", type="primary", use_container_width=True):
+            etat.ajouts = []
+            etat.propositions = []
+            aller("nouveau_cr", cid)
 
-SECTIONS DISPONIBLES (avec leurs derniers points, pour savoir de quoi parle chacune) :
-{chr(10).join("- " + nom + "".join(chr(10) + "    · " + pt for pt in apercu[nom]) for nom in sections)}
+    onglets = ["Comptes rendus", "Équipe"] + (["Importer un CR existant"] if droit == "redaction" else [])
+    tabs = st.tabs(onglets)
 
-POINTS OUVERTS DU CR PRÉCÉDENT ([id] section : texte | action par | pour le | fait le) :
-{chr(10).join(f"[{p['id']}] {p['section']} : {p['texte'][:200]} | {p['responsable']} | {p['pour_le']} | {p['fait_le']}" for p in ouverts) or "aucun"}
+    with tabs[0]:
+        if not crs:
+            st.info("Aucun CR pour ce chantier. Commencez par importer le dernier CR Word existant "
+                    "(onglet « Importer un CR existant ») : il servira de base au suivant.")
+        for cr in crs:
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns([1, 2, 2, 3])
+                c1.markdown(f"**n°{cr['numero']}**")
+                c2.write(date_fr(cr["date_reunion"]))
+                c3.markdown(f"{cr['auteur'] or '—'}<br>{badge(cr['statut'])}", unsafe_allow_html=True)
+                with c4:
+                    try:
+                        st.download_button("Télécharger (Word)", fichier(cr["fichier"]),
+                                           file_name=f"{c['nom']}_CR_{cr['numero']:03d}.docx",
+                                           key=f"dl_{cr['id']}", use_container_width=True)
+                    except Exception:
+                        st.warning("Fichier introuvable")
+                    if droit == "redaction":
+                        if cr["statut"] == "Brouillon" and st.button("Valider", key=f"val_{cr['id']}", use_container_width=True):
+                            db.changer_statut_cr(cr["id"], "Validé")
+                            st.rerun()
+                        if cr["statut"] == "Validé" and st.button("Marquer comme diffusé", key=f"dif_{cr['id']}", use_container_width=True):
+                            db.changer_statut_cr(cr["id"], "Diffusé")
+                            st.rerun()
+                        if cr["statut"] == "Brouillon" and cr is crs[0]:
+                            if st.button("Supprimer ce brouillon", key=f"sup_{cr['id']}", use_container_width=True):
+                                stockage.supprimer(db.supprimer_cr(cr["id"]))
+                                st.rerun()
 
-Notes :
-{notes}
+    with tabs[1]:
+        equipe = db.equipe_chantier(cid)
+        if not equipe:
+            st.caption("Aucun membre attribué (l'administrateur voit tous les chantiers).")
+        for m in equipe:
+            st.write(f"**{m['nom']}** — {m['email']} — {'rédaction' if m['droit'] == 'redaction' else 'lecture'}")
 
-CR n° : {num_cr} — Date du jour : {JOURS_FR[date_cr.weekday()]} {date_cr.strftime('%d-%m-%y')}"""
-
-                    # L'IA remplit un « formulaire » : chaque colonne du tableau séparément.
-                    # Le format JSON est garanti par l'API (sortie structurée).
-                    schema = {
-                        "type": "object",
-                        "properties": {
-                            "points": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "section": {"type": "string", "enum": list(sections)},
-                                        "texte": {"type": "string"},
-                                        "responsable": {"type": "string"},
-                                        "pour_le": {"type": "string", "description": "Échéance JJ-MM-AA ou vide"},
-                                        "fait_le": {"type": "string", "description": "Vide si pas terminé, date JJ-MM-AA si précisée, sinon FAIT"},
-                                    },
-                                    "required": ["section", "texte", "responsable", "pour_le", "fait_le"],
-                                    "additionalProperties": False,
-                                },
-                            },
-                            "mises_a_jour": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": {"type": "string", "enum": [p["id"] for p in ouverts]} if ouverts else {"type": "string"},
-                                        "fait_le": {"type": "string", "description": "FAIT, JJ-MM-AA, EN COURS, EN ATT ou vide"},
-                                        "pour_le": {"type": "string", "description": "Nouvelle échéance JJ-MM-AA ou vide"},
-                                        "complement": {"type": "string", "description": "Phrase ajoutée au texte existant, ou vide"},
-                                    },
-                                    "required": ["id", "fait_le", "pour_le", "complement"],
-                                    "additionalProperties": False,
-                                },
-                            },
-                        },
-                        "required": ["points", "mises_a_jour"],
-                        "additionalProperties": False,
-                    }
-                    msg = client.beta.messages.create(
-                        model="claude-sonnet-5-5",
-                        max_tokens=16000,
-                        # Effort bas : tâche de mise en forme, on limite la réflexion (et le coût)
-                        output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
-                        # Si le modèle refuse la demande, l'API la relance sur un modèle de secours
-                        betas=["server-side-fallback-2026-07-01"],
-                        fallbacks="default",
-                        messages=[{"role": "user", "content": prompt}]
-                    )
-                    if msg.stop_reason == "refusal":
-                        st.error("⚠️ L'IA a refusé de traiter ces notes. Reformule-les puis réessaie.")
-                    elif msg.stop_reason == "max_tokens":
-                        st.error("⚠️ Réponse de l'IA tronquée : découpe tes notes en deux et réessaie.")
+    if droit == "redaction":
+        with tabs[2]:
+            st.caption("Importez un CR Word déjà rédigé (par exemple le dernier CR envoyé). "
+                       "L'appli s'en servira comme base pour le CR suivant.")
+            with st.form("import_cr", clear_on_submit=True):
+                televerse = st.file_uploader("Fichier Word (.docx)", type=["docx"])
+                numero = st.number_input("Numéro du CR", min_value=1, step=1,
+                                         value=(crs[0]["numero"] + 1) if crs else 1)
+                date_reu = st.date_input("Date de la réunion", value=date.today(), format="DD/MM/YYYY")
+                statut = st.selectbox("Statut", ["Diffusé", "Validé", "Brouillon"])
+                if st.form_submit_button("Importer", type="primary"):
+                    if not televerse:
+                        st.error("Choisissez un fichier .docx.")
+                    elif any(x["numero"] == numero for x in crs):
+                        st.error(f"Le CR n°{numero} existe déjà pour ce chantier.")
                     else:
-                        texte_json = next(b.text for b in msg.content if b.type == "text")
-                        reponse = json.loads(texte_json)
-                        st.session_state.pop("points_edites", None)
-                        st.session_state.pop("maj_editees", None)
-                        par_id = {p["id"]: p for p in ouverts}
-                        st.session_state.update({
-                            "points": reponse["points"],
-                            "ouverts": ouverts,
-                            # Texte d'origine affiché à côté de chaque mise à jour proposée
-                            "mises_a_jour": [
-                                {"id": m["id"], "section": par_id[m["id"]]["section"], "texte": par_id[m["id"]]["texte"],
-                                 "fait_le": m["fait_le"], "pour_le": m["pour_le"], "complement": m["complement"]}
-                                for m in reponse["mises_a_jour"] if m["id"] in par_id
-                            ],
-                            "sections": sections,
-                            "num_cr": num_cr,
-                            "date_cr": date_cr,
-                            "prochain": prochain,
-                            "doc_bytes": doc_bytes,
-                        })
-                except Exception as e:
-                    st.error(f"Erreur API : {e}")
+                        contenu = televerse.getvalue()
+                        try:
+                            texte = word.extraire_texte(contenu)
+                        except Exception:
+                            st.error("Ce fichier Word n'a pas pu être lu. Vérifiez qu'il s'agit bien d'un .docx.")
+                        else:
+                            cle = stockage.enregistrer(cid, int(numero), contenu)
+                            db.ajouter_cr(cid, int(numero), date_reu.isoformat(), utilisateur["id"], statut, cle, texte)
+                            st.success(f"CR n°{numero} importé.")
+                            st.rerun()
 
-    # ── Résultat & export ─────────────────────────────────────────────────────
-    if "points" in st.session_state:
-        st.markdown("### ✅ Étape 5 — Points générés")
-        st.caption("Vérifie et corrige directement dans le tableau (ajout / suppression de lignes possibles).")
-        points_edites = st.data_editor(
-            st.session_state["points"],
-            key="points_edites",
-            num_rows="dynamic",
-            use_container_width=True,
-            column_order=["section", "texte", "responsable", "pour_le", "fait_le"],
-            column_config={
-                "section": st.column_config.SelectboxColumn(
-                    "Section", options=list(st.session_state["sections"]), required=True, width="medium"
-                ),
-                "texte": st.column_config.TextColumn("Texte", width="large"),
-                "responsable": st.column_config.TextColumn("Action par", width="small"),
-                "pour_le": st.column_config.TextColumn("Pour le", width="small", help="Échéance JJ-MM-AA"),
-                "fait_le": st.column_config.TextColumn("Fait le", width="small", help="Vide, FAIT ou date JJ-MM-AA"),
-            },
-        )
 
-        maj_editees = []
-        if st.session_state.get("mises_a_jour"):
-            st.markdown("#### 🔄 Mises à jour des points du CR précédent")
-            st.caption("Ces points existants seront complétés en bleu. Supprime une ligne pour ignorer la mise à jour.")
-            maj_editees = st.data_editor(
-                st.session_state["mises_a_jour"],
-                key="maj_editees",
-                num_rows="dynamic",
-                use_container_width=True,
-                column_order=["section", "texte", "fait_le", "pour_le", "complement"],
-                disabled=["section", "texte"],
-                column_config={
-                    "section": st.column_config.TextColumn("Section", width="small"),
-                    "texte": st.column_config.TextColumn("Point existant", width="large"),
-                    "fait_le": st.column_config.TextColumn("Fait le", width="small", help="FAIT, JJ-MM-AA, EN COURS, EN ATT ou vide"),
-                    "pour_le": st.column_config.TextColumn("Nouvelle échéance", width="small"),
-                    "complement": st.column_config.TextColumn("Complément ajouté au texte", width="large"),
-                },
-            )
+def page_nouveau_cr():
+    cid = etat.chantier_id
+    c = db.chantier(cid)
+    if db.droit_sur_chantier(utilisateur, cid) != "redaction":
+        st.error("Vous n'avez pas le droit de rédaction sur ce chantier.")
+        return
+    base = db.dernier_cr(cid)
+    if not base:
+        st.warning("Importez d'abord un CR existant pour ce chantier.")
+        return
+    numero = base["numero"] + 1
 
-        st.markdown("### 📥 Étape 6 — Générer le Word")
-        if st.button("📄 Créer le nouveau CR Word", type="primary", use_container_width=True):
-            with st.spinner("Insertion dans le document..."):
-                try:
-                    doc2 = Document(io.BytesIO(st.session_state["doc_bytes"]))
-                    num = st.session_state["num_cr"]
-                    dt = st.session_state["date_cr"]
-                    rdv = st.session_state["prochain"]
-                    smap = st.session_state["sections"]
-                    date_cr_fmt = dt.strftime("%d-%m-%y")  # format du CR : 28-10-26
+    if st.button(f"← {c['nom']}"):
+        aller("chantier", cid)
+    st.title(f"Nouveau CR n°{numero}")
+    st.caption(f"Basé sur le CR n°{base['numero']} · trame Word conservée")
 
-                    # Jours en français pour le titre
-                    date_titre = f"{JOURS_FR[dt.weekday()]} {dt.day} {MOIS_FR[dt.month - 1]} {dt.year}"
+    try:
+        contenu_base = fichier(base["fichier"])
+        sections = word.lister_sections(contenu_base)
+    except Exception as e:
+        st.error(f"Impossible de lire le CR n°{base['numero']} : {e}")
+        return
+    if not sections:
+        st.error("Aucune section (titre) n'a été détectée dans le CR précédent. "
+                 "Les titres doivent utiliser un style « Titre » de Word ou être en gras.")
+        return
 
-                    # Avant d'ajouter le nouveau bleu, l'ancien passe en noir
-                    if repasser_noir:
-                        nb_noir = repasser_en_noir(doc2)
-                        st.info(f"🖤 {nb_noir} passages bleus du CR précédent repassés en noir")
+    date_reu = st.date_input("Date de la réunion", value=date.today(), format="DD/MM/YYYY")
 
-                    # Points ouverts : retards recalculés, puis mises à jour validées (prioritaires)
-                    ouverts_par_id = {p["id"]: p for p in st.session_state.get("ouverts", [])}
-                    nb_retards = 0
-                    if maj_retards:
-                        for p in ouverts_par_id.values():
-                            if n := retard_jours(p, dt):
-                                maj_cellule(doc2, p["id"], "fait_le", f"RAPPEL {n} JOURS DE RETARD", couleur=ROUGE)
-                                nb_retards += 1
-                    nb_maj = 0
-                    for m in maj_editees:
-                        if m.get("id") not in ouverts_par_id:
-                            continue
-                        modifie = False
-                        for role in ("fait_le", "pour_le"):
-                            valeur = (m.get(role) or "").strip().replace("/", "-")
-                            if valeur:
-                                maj_cellule(doc2, m["id"], role, valeur)
-                                modifie = True
-                        complement = (m.get("complement") or "").strip()
-                        if complement:
-                            maj_cellule(doc2, m["id"], "texte", complement, ajouter=True)
-                            modifie = True
-                        nb_maj += modifie
+    with st.container(border=True):
+        st.subheader("1. Notes de réunion")
+        notes = st.text_area("Notes brutes (toutes sections confondues)", height=220,
+                             placeholder="ex. :\nASCENSEUR (OTIS)\nOTIS va transmettre les plans cette semaine\n\nGO (ROC)\nAvancement pas bougé depuis la semaine dernière\nEffectifs : 5 ROC 27 AHT",
+                             help="Astuce dictée : sous Windows, appuyez sur Windows + H pour dicter vos notes.")
+        st.caption("🎤 Pour dicter : Windows + H (Windows) ou touche Fn deux fois (Mac). "
+                   "Ne saisissez ni montants ni données personnelles.")
+        if st.button("Reformuler avec l'IA", type="primary", use_container_width=True, disabled=not notes.strip()):
+            etapes = [
+                "Lecture des notes…",
+                "Analyse des sections du CR…",
+                "Reformulation des points avec l'IA…",
+                "Répartition par section…",
+                "Finalisation…",
+            ]
+            barre = st.progress(0, text=etapes[0])
+            import time
+            try:
+                for i, label in enumerate(etapes[:-1]):
+                    barre.progress((i + 1) * 18, text=label)
+                    time.sleep(0.3)
+                resultats = ia.reformuler_avec_sections(notes, sections)
+                barre.progress(100, text="✅ Reformulation terminée !")
+                time.sleep(0.5)
+                barre.empty()
+                etat.propositions = resultats
+            except Exception as e:
+                barre.empty()
+                st.error(f"L'IA n'a pas répondu : {e}")
 
-                    for para in tous_les_paragraphes(doc2):
-                        txt = para.text.upper()
+    # ── Relecture des propositions par section ────────────────────────────────
+    if etat.propositions:
+        st.subheader("2. Relecture par section")
+        st.warning("Texte proposé par l'IA : relisez-le. Vous restez responsable du contenu.")
 
-                        # Mise à jour numéro + date dans le titre principal
-                        # Travail sur le texte complet : Word découpe souvent le titre en plusieurs runs
-                        if "CR DE REUNION" in txt or "CR DE RÉUNION" in txt:
-                            full_text = para.text
-                            new_text = full_text
-                            # Remplacer le numéro (N°28 → N°{num})
-                            if num:
-                                new_text = re.sub(r'N°\s*\d+', f'N°{num}', new_text)
-                            # Remplacer "MARDI 20 OCTOBRE 2026" (avec ou sans DU devant)
-                            new_text = re.sub(
-                                r'(LUNDI|MARDI|MERCREDI|JEUDI|VENDREDI|SAMEDI|DIMANCHE)\s+\d{1,2}\s+\w+\s+\d{4}',
-                                date_titre, new_text, flags=re.IGNORECASE
-                            )
-                            if new_text != full_text:
-                                remplacer_texte_paragraphe(para, new_text)
+        # Regrouper par section
+        from collections import defaultdict
+        par_section = defaultdict(list)
+        for p in etat.propositions:
+            par_section[p["section_index"]].append(p["texte"])
 
-                        # Mise à jour prochain RDV
-                        if "PROCHAIN RDV" in txt and rdv:
-                            full_text = para.text
-                            # Remplacer tout ce qui suit "le "
-                            new_text = re.sub(
-                                r'(?<=\ble\s).*',
-                                rdv, full_text, flags=re.IGNORECASE | re.DOTALL
-                            )
-                            if new_text == full_text:
-                                # Fallback : depuis le premier jour de semaine
-                                new_text = re.sub(
-                                    r'(LUNDI|MARDI|MERCREDI|JEUDI|VENDREDI|SAMEDI|DIMANCHE).*',
-                                    rdv, full_text, flags=re.IGNORECASE | re.DOTALL
-                                )
-                            if new_text != full_text:
-                                remplacer_texte_paragraphe(para, new_text)
+        # Initialiser les états d'édition ligne par ligne
+        etat.setdefault("lignes_editees", {})
+        # Remplir depuis etat.propositions si pas encore initialisé
+        for idx, textes in par_section.items():
+            if idx not in etat.lignes_editees:
+                etat.lignes_editees[idx] = list(textes)
 
-                    # Insertion dans le tableau
-                    nb_ajouts = 0
-                    modeles = {}  # une ligne d'origine par tableau, choisie avant tout ajout
-                    for point in points_edites:
-                        texte = (point.get("texte") or "").strip()
-                        if not texte or point.get("section") not in smap:
-                            continue
-                        table = doc2.tables[smap[point["section"]]]
-                        modele = modeles.setdefault(smap[point["section"]], ligne_modele(table))
-                        cells = ajouter_ligne(table, modele)
-                        roles = colonnes_du_tableau(table, len(cells))
-                        valeurs = {
-                            "texte": texte,
-                            "responsable": (point.get("responsable") or "").strip(),
-                            "note_le": date_cr_fmt,
-                            "pour_le": (point.get("pour_le") or "").strip().replace("/", "-"),
-                            "fait_le": (point.get("fait_le") or "").strip().replace("/", "-"),
-                        }
-                        # Toutes les cellules copiées sont vidées, puis remplies selon leur colonne
-                        for i, cell in enumerate(cells):
-                            role = next((r for r, idx in roles.items() if idx == i), None)
-                            ecrire_dans_cellule(cell, valeurs.get(role, ""), gras_majuscules=(role == "texte"))
-                        nb_ajouts += 1
-
-                    output = io.BytesIO()
-                    doc2.save(output)
-                    output.seek(0)
-                    nom = f"CR_CHANTIER_N{num}_{dt.strftime('%d-%m-%Y')}.docx"
-                    st.download_button(
-                        f"⬇️ Télécharger {nom}",
-                        data=output,
-                        file_name=nom,
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        use_container_width=True
+        # Afficher une zone éditable par section — ligne par ligne
+        modif = False
+        for idx, textes in par_section.items():
+            titre_section = next((s["titre"] for s in sections if s["index"] == idx), f"Section {idx}")
+            with st.container(border=True):
+                st.markdown(f"**{titre_section}**")
+                lignes = etat.lignes_editees.get(idx, list(textes))
+                nouvelles_lignes = []
+                for j, ligne in enumerate(lignes):
+                    c_txt, c_del = st.columns([10, 1])
+                    nouvelle = c_txt.text_input(
+                        f"Point {j+1}",
+                        value=ligne,
+                        key=f"ligne_{idx}_{j}",
+                        label_visibility="collapsed"
                     )
-                    st.success(
-                        f"✅ CR généré : {nb_ajouts} nouveaux points, {nb_maj} points mis à jour, "
-                        f"{nb_retards} retards recalculés. Télécharge le fichier ci-dessus."
-                    )
+                    nouvelles_lignes.append(nouvelle)
+                    if c_del.button("✕", key=f"del_{idx}_{j}", help="Supprimer ce point"):
+                        lignes.pop(j)
+                        etat.lignes_editees[idx] = lignes
+                        modif = True
+                        break
+                else:
+                    etat.lignes_editees[idx] = nouvelles_lignes
+                # Bouton pour ajouter une ligne vide
+                if st.button(f"+ Ajouter un point dans « {titre_section} »", key=f"add_{idx}"):
+                    etat.lignes_editees[idx] = nouvelles_lignes + [""]
+                    modif = True
 
-                except Exception as e:
-                    st.error(f"Erreur : {e}")
-                    import traceback
-                    st.code(traceback.format_exc())
+        if modif:
+            st.rerun()
 
-else:
-    st.info("👆 Upload le fichier Word du CR précédent pour commencer")
+        col1, col2 = st.columns(2)
+        if col1.button("✅ Ajouter tous les points au CR", type="primary", use_container_width=True):
+            for idx, lignes in etat.lignes_editees.items():
+                nettes = [l.strip() for l in lignes if l.strip()]
+                if nettes:
+                    etat.ajouts.append({"section_index": idx, "textes": nettes})
+            etat.propositions = []
+            etat.lignes_editees = {}
+            st.rerun()
+        if col2.button("🗑️ Annuler", use_container_width=True):
+            etat.propositions = []
+            etat.lignes_editees = {}
+            st.rerun()
+
+    # ── Points ajoutés ────────────────────────────────────────────────────────
+    st.subheader("3. Points ajoutés au CR")
+    if not etat.ajouts:
+        st.caption("Aucun point pour l'instant.")
+    for i, a in enumerate(etat.ajouts):
+        with st.container(border=True):
+            titre_section = next((s["titre"] for s in sections if s["index"] == a["section_index"]), f"Section {a['section_index']}")
+            st.markdown(f"**{titre_section}**")
+            for t in a["textes"]:
+                st.write(f"• {t}")
+            if st.button("Retirer", key=f"retirer_{i}"):
+                etat.ajouts.pop(i)
+                st.rerun()
+
+    if st.button(f"Générer le CR n°{numero}", type="primary", disabled=not etat.ajouts):
+        nouveau, bilan = word.generer_cr(contenu_base, etat.ajouts, base["numero"], numero,
+                                         couleur=COULEUR_NOUVEAUX_POINTS)
+        cle = stockage.enregistrer(cid, numero, nouveau)
+        db.ajouter_cr(cid, numero, date_reu.isoformat(), utilisateur["id"], "Brouillon", cle,
+                      word.extraire_texte(nouveau))
+        etat.ajouts = []
+        st.success(f"CR n°{numero} enregistré en brouillon : {bilan['points_ajoutes']} point(s) ajouté(s), "
+                   f"numéro mis à jour à {bilan['numeros_remplaces']} endroit(s).")
+        if bilan["numeros_remplaces"] == 0:
+            st.info("Le numéro du CR n'a pas été trouvé dans le document : pensez à le modifier à la main.")
+        st.download_button("Télécharger le CR (Word)", nouveau,
+                           file_name=f"{c['nom']}_CR_{numero:03d}.docx")
+        st.caption("Relisez-le dans Word (dates, présents, planning), puis validez-le depuis la page du chantier.")
+
+
+def page_recherche():
+    st.title("Recherche")
+    terme = st.text_input("Mot à chercher dans les CR (ex. : étanchéité, réservations, plans d'exécution)")
+    if terme:
+        resultats = db.rechercher(utilisateur, terme)
+        st.caption(f"{len(resultats)} résultat(s)")
+        for r in resultats:
+            texte = r["texte"] or ""
+            pos = texte.lower().find(terme.lower())
+            extrait = texte[max(0, pos - 80): pos + 120].replace("\n", " ") if pos >= 0 else ""
+            with st.container(border=True):
+                g, d = st.columns([4, 1])
+                g.markdown(f"**{r['chantier']}** — CR n°{r['numero']} du {date_fr(r['date_reunion'])}")
+                g.caption(f"…{extrait}…")
+                if d.button("Ouvrir le chantier", key=f"rech_{r['id']}"):
+                    aller("chantier", r["chantier_id"])
+
+
+def page_mot_de_passe():
+    st.title("Mon mot de passe")
+    with st.form("mdp", clear_on_submit=True):
+        actuel = st.text_input("Mot de passe actuel", type="password")
+        nouveau = st.text_input("Nouveau mot de passe (8 caractères minimum)", type="password")
+        nouveau2 = st.text_input("Confirmer", type="password")
+        if st.form_submit_button("Changer", type="primary"):
+            if not db.authentifier(utilisateur["email"], actuel):
+                st.error("Mot de passe actuel incorrect.")
+            elif len(nouveau) < 8 or nouveau != nouveau2:
+                st.error("Le nouveau mot de passe doit faire 8 caractères minimum et être confirmé.")
+            else:
+                db.changer_mot_de_passe(utilisateur["id"], nouveau)
+                st.success("Mot de passe modifié.")
+
+
+def page_admin():
+    if not est_admin:
+        st.error("Réservé à l'administrateur.")
+        return
+    st.title("Administration")
+    t_users, t_chantiers, t_acces, t_sauvegarde = st.tabs(["Utilisateurs", "Chantiers", "Accès", "Sauvegarde"])
+
+    with t_users:
+        with st.form("nouvel_utilisateur", clear_on_submit=True):
+            st.subheader("Créer un compte")
+            nom = st.text_input("Nom et prénom")
+            email = st.text_input("E-mail")
+            mdp = st.text_input("Mot de passe provisoire (8 caractères minimum)", type="password")
+            role = st.selectbox("Rôle", ["utilisateur", "admin"])
+            if st.form_submit_button("Créer", type="primary"):
+                if not (nom and email and len(mdp) >= 8):
+                    st.error("Nom, e-mail et mot de passe (8 caractères min.) obligatoires.")
+                else:
+                    try:
+                        db.creer_utilisateur(nom, email, mdp, role)
+                        st.success(f"Compte créé pour {nom}. Communiquez-lui son mot de passe provisoire.")
+                    except Exception:
+                        st.error("Cet e-mail existe déjà.")
+        st.subheader("Comptes existants")
+        for u in db.liste_utilisateurs():
+            g, d = st.columns([4, 1])
+            g.write(f"**{u['nom']}** — {u['email']} — {u['role']}" + ("" if u["actif"] else " — *désactivé*"))
+            if u["id"] != utilisateur["id"]:
+                libelle = "Désactiver" if u["actif"] else "Réactiver"
+                if d.button(libelle, key=f"act_{u['id']}"):
+                    db.activer_utilisateur(u["id"], not u["actif"])
+                    st.rerun()
+
+    with t_chantiers:
+        with st.form("nouveau_chantier", clear_on_submit=True):
+            st.subheader("Créer un chantier")
+            nom = st.text_input("Nom du chantier")
+            ville = st.text_input("Ville")
+            moa = st.text_input("Maître d'ouvrage")
+            if st.form_submit_button("Créer", type="primary"):
+                if not nom:
+                    st.error("Le nom est obligatoire.")
+                else:
+                    db.creer_chantier(nom, ville, moa)
+                    st.success(f"Chantier « {nom} » créé.")
+        st.subheader("Chantiers existants")
+        for ch in db.tous_les_chantiers():
+            g, d = st.columns([4, 1])
+            g.write(f"**{ch['nom']}** — {ch['ville'] or '—'}")
+            statuts = ["En cours", "Réceptionné", "Archivé"]
+            nouveau = d.selectbox("Statut", statuts, index=statuts.index(ch["statut"]) if ch["statut"] in statuts else 0,
+                                  key=f"st_{ch['id']}", label_visibility="collapsed")
+            if nouveau != ch["statut"]:
+                db.modifier_statut_chantier(ch["id"], nouveau)
+                st.rerun()
+
+    with t_acces:
+        users = [u for u in db.liste_utilisateurs() if u["role"] != "admin" and u["actif"]]
+        chantiers = db.tous_les_chantiers()
+        if not users or not chantiers:
+            st.info("Créez d'abord au moins un utilisateur (non admin) et un chantier.")
+        else:
+            with st.form("acces"):
+                u = st.selectbox("Utilisateur", users, format_func=lambda x: x["nom"])
+                ch = st.selectbox("Chantier", chantiers, format_func=lambda x: x["nom"])
+                droit = st.radio("Droit", ["redaction", "lecture"], horizontal=True,
+                                 format_func=lambda x: "Rédaction" if x == "redaction" else "Lecture seule")
+                g, d = st.columns(2)
+                if g.form_submit_button("Donner l'accès", type="primary"):
+                    db.donner_acces(u["id"], ch["id"], droit)
+                    st.success(f"{u['nom']} a maintenant accès à {ch['nom']}.")
+                if d.form_submit_button("Retirer l'accès"):
+                    db.retirer_acces(u["id"], ch["id"])
+                    st.success("Accès retiré.")
+
+    with t_sauvegarde:
+        st.caption("Téléchargez une copie complète (base + tous les fichiers Word). "
+                   "À faire régulièrement et à conserver sur un autre support.")
+        if st.button("Préparer la sauvegarde"):
+            with st.spinner("Préparation…"):
+                contenu_zip = stockage.sauvegarde_zip(db.exporter_tout())
+            st.download_button("Télécharger la sauvegarde (.zip)", contenu_zip,
+                               file_name=f"sauvegarde_CR_{date.today().isoformat()}.zip")
+
+
+PAGES = {
+    "chantiers": page_chantiers,
+    "chantier": page_chantier,
+    "nouveau_cr": page_nouveau_cr,
+    "recherche": page_recherche,
+    "mot_de_passe": page_mot_de_passe,
+    "admin": page_admin,
+}
+PAGES.get(etat.page, page_chantiers)()
