@@ -455,9 +455,8 @@ if uploaded_file:
                 barre.progress((i + 1) * 15, text=label)
                 time.sleep(0.25)
             try:
-                try:
-                    client = anthropic.Anthropic(api_key=api_key)
-                    prompt = f"""Tu es assistant MOE chez MH2O, ingénierie du bâtiment.
+                client = anthropic.Anthropic(api_key=api_key)
+                prompt = f"""Tu es assistant MOE chez MH2O, ingénierie du bâtiment.
 Reformule ces notes brutes en points de CR professionnels et range chacun dans la bonne section du CR.
 
 RÈGLES :
@@ -505,86 +504,84 @@ Notes :
 
 CR n° : {num_cr} — Date du jour : {JOURS_FR[date_cr.weekday()]} {date_cr.strftime('%d-%m-%y')}"""
 
-                    # L'IA remplit un « formulaire » : chaque colonne du tableau séparément.
-                    # Le format JSON est garanti par l'API (sortie structurée).
-                    schema = {
-                        "type": "object",
-                        "properties": {
-                            "points": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "section": {"type": "string", "enum": list(sections)},
-                                        "texte": {"type": "string"},
-                                        "responsable": {"type": "string"},
-                                        "pour_le": {"type": "string", "description": "Échéance JJ-MM-AA ou vide"},
-                                        "fait_le": {"type": "string", "description": "Vide si pas terminé, date JJ-MM-AA si précisée, sinon FAIT"},
-                                    },
-                                    "required": ["section", "texte", "responsable", "pour_le", "fait_le"],
-                                    "additionalProperties": False,
+                # L'IA remplit un « formulaire » : chaque colonne du tableau séparément.
+                # Le format JSON est garanti par l'API (sortie structurée).
+                schema = {
+                    "type": "object",
+                    "properties": {
+                        "points": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "section": {"type": "string", "enum": list(sections)},
+                                    "texte": {"type": "string"},
+                                    "responsable": {"type": "string"},
+                                    "pour_le": {"type": "string", "description": "Échéance JJ-MM-AA ou vide"},
+                                    "fait_le": {"type": "string", "description": "Vide si pas terminé, date JJ-MM-AA si précisée, sinon FAIT"},
                                 },
-                            },
-                            "mises_a_jour": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": {"type": "string", "enum": [p["id"] for p in ouverts]} if ouverts else {"type": "string"},
-                                        "fait_le": {"type": "string", "description": "FAIT, JJ-MM-AA, EN COURS, EN ATT ou vide"},
-                                        "pour_le": {"type": "string", "description": "Nouvelle échéance JJ-MM-AA ou vide"},
-                                        "complement": {"type": "string", "description": "Phrase ajoutée au texte existant, ou vide"},
-                                    },
-                                    "required": ["id", "fait_le", "pour_le", "complement"],
-                                    "additionalProperties": False,
-                                },
+                                "required": ["section", "texte", "responsable", "pour_le", "fait_le"],
+                                "additionalProperties": False,
                             },
                         },
-                        "required": ["points", "mises_a_jour"],
-                        "additionalProperties": False,
-                    }
-                    msg = client.beta.messages.create(
-                        model="claude-sonnet-5-5",
-                        max_tokens=16000,
-                        # Effort bas : tâche de mise en forme, on limite la réflexion (et le coût)
-                        output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
-                        # Si le modèle refuse la demande, l'API la relance sur un modèle de secours
-                        betas=["server-side-fallback-2026-07-01"],
-                        fallbacks="default",
-                        messages=[{"role": "user", "content": prompt}]
-                    )
-                    if msg.stop_reason == "refusal":
-                        barre.empty()
-                        st.error("⚠️ L'IA a refusé de traiter ces notes. Reformule-les puis réessaie.")
-                    elif msg.stop_reason == "max_tokens":
-                        barre.empty()
-                        st.error("⚠️ Réponse de l'IA tronquée : découpe tes notes en deux et réessaie.")
-                    else:
-                        texte_json = next(b.text for b in msg.content if b.type == "text")
-                        reponse = json.loads(texte_json)
-                        st.session_state.pop("points_edites", None)
-                        st.session_state.pop("maj_editees", None)
-                        par_id = {p["id"]: p for p in ouverts}
-                        st.session_state.update({
-                            "points": reponse["points"],
-                            "ouverts": ouverts,
-                            "mises_a_jour": [
-                                {"id": m["id"], "section": par_id[m["id"]]["section"], "texte": par_id[m["id"]]["texte"],
-                                 "fait_le": m["fait_le"], "pour_le": m["pour_le"], "complement": m["complement"]}
-                                for m in reponse["mises_a_jour"] if m["id"] in par_id
-                            ],
-                            "sections": sections,
-                            "num_cr": num_cr,
-                            "date_cr": date_cr,
-                            "prochain": prochain,
-                            "doc_bytes": doc_bytes,
-                        })
-                        barre.progress(100, text="✅ Points générés !")
-                        time.sleep(0.5)
-                        barre.empty()
-                except Exception as e:
+                        "mises_a_jour": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string", "enum": [p["id"] for p in ouverts]} if ouverts else {"type": "string"},
+                                    "fait_le": {"type": "string", "description": "FAIT, JJ-MM-AA, EN COURS, EN ATT ou vide"},
+                                    "pour_le": {"type": "string", "description": "Nouvelle échéance JJ-MM-AA ou vide"},
+                                    "complement": {"type": "string", "description": "Phrase ajoutée au texte existant, ou vide"},
+                                },
+                                "required": ["id", "fait_le", "pour_le", "complement"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    "required": ["points", "mises_a_jour"],
+                    "additionalProperties": False,
+                }
+                msg = client.beta.messages.create(
+                    model="claude-sonnet-5-5",
+                    max_tokens=16000,
+                    output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
+                    betas=["server-side-fallback-2026-07-01"],
+                    fallbacks="default",
+                    messages=[{"role": "user", "content": prompt}]
+                )
+                if msg.stop_reason == "refusal":
                     barre.empty()
-                    st.error(f"Erreur API : {e}")
+                    st.error("⚠️ L'IA a refusé de traiter ces notes. Reformule-les puis réessaie.")
+                elif msg.stop_reason == "max_tokens":
+                    barre.empty()
+                    st.error("⚠️ Réponse de l'IA tronquée : découpe tes notes en deux et réessaie.")
+                else:
+                    texte_json = next(b.text for b in msg.content if b.type == "text")
+                    reponse = json.loads(texte_json)
+                    st.session_state.pop("points_edites", None)
+                    st.session_state.pop("maj_editees", None)
+                    par_id = {p["id"]: p for p in ouverts}
+                    st.session_state.update({
+                        "points": reponse["points"],
+                        "ouverts": ouverts,
+                        "mises_a_jour": [
+                            {"id": m["id"], "section": par_id[m["id"]]["section"], "texte": par_id[m["id"]]["texte"],
+                             "fait_le": m["fait_le"], "pour_le": m["pour_le"], "complement": m["complement"]}
+                            for m in reponse["mises_a_jour"] if m["id"] in par_id
+                        ],
+                        "sections": sections,
+                        "num_cr": num_cr,
+                        "date_cr": date_cr,
+                        "prochain": prochain,
+                        "doc_bytes": doc_bytes,
+                    })
+                    barre.progress(100, text="✅ Points générés !")
+                    time.sleep(0.5)
+                    barre.empty()
+            except Exception as e:
+                barre.empty()
+                st.error(f"Erreur API : {e}")
 
     # ── Résultat & export ─────────────────────────────────────────────────────
     if "points" in st.session_state:
